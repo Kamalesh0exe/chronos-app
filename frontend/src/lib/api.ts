@@ -185,10 +185,17 @@ export const authApi = {
 };
 
 export const chatApi = {
-  sendMessage: (query: string, strategy: string = "hybrid", useReranker: boolean = true, conversationId?: string) =>
+  sendMessage: (
+    query: string,
+    strategy: string = "hybrid",
+    useReranker: boolean = true,
+    conversationId?: string,
+    documentId?: string
+  ) =>
     api.post<ChatResponse>("/chat/", {
       query,
       conversation_id: conversationId,
+      ...(documentId && documentId !== "all" ? { document_id: documentId } : {}),
       retrieval_strategy: strategy,
       use_reranker: useReranker,
     }),
@@ -203,7 +210,8 @@ export const chatApi = {
       onToken?: (token: string) => void;
       onDone?: (data: { latency?: LatencyBreakdown }) => void;
       onError?: (err: any) => void;
-    } = {}
+    } = {},
+    documentId?: string
   ) => {
     const token =
       typeof window !== "undefined"
@@ -222,6 +230,7 @@ export const chatApi = {
       body: JSON.stringify({
         query,
         conversation_id: conversationId,
+        ...(documentId && documentId !== "all" ? { document_id: documentId } : {}),
         retrieval_strategy: strategy,
         use_reranker: useReranker,
       }),

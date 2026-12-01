@@ -90,6 +90,7 @@ def search_vectors(
     query_filter: Optional[Filter] = None,
     organization_id: Optional[str] = None,
     allowed_access_levels: Optional[List[str]] = None,
+    document_id: Optional[str] = None,
 ) -> List[Tuple[str, float, Dict[str, Any]]]:
     """Execute dense vector similarity search against Qdrant with tenant and role filtering."""
     name = collection_name or settings.QDRANT_COLLECTION
@@ -112,6 +113,13 @@ def search_vectors(
                 models.FieldCondition(
                     key="access_level",
                     match=models.MatchAny(any=allowed_access_levels),
+                )
+            )
+        if document_id:
+            must_conditions.append(
+                models.FieldCondition(
+                    key="document_id",
+                    match=models.MatchValue(value=document_id),
                 )
             )
 

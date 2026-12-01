@@ -30,6 +30,7 @@ class BM25Retriever:
         top_k: int = 10,
         organization_id: Optional[str] = None,
         allowed_access_levels: Optional[List[str]] = None,
+        document_id: Optional[str] = None,
     ) -> List[Tuple[str, float, Dict[str, Any]]]:
         """Search indexed chunks with BM25, filtered by organization and access level.
         
@@ -39,6 +40,8 @@ class BM25Retriever:
             if organization_id and meta.get("organization_id") and meta.get("organization_id") != organization_id:
                 return False
             if allowed_access_levels and meta.get("access_level") and meta.get("access_level") not in allowed_access_levels:
+                return False
+            if document_id and meta.get("document_id") != document_id:
                 return False
             return True
 

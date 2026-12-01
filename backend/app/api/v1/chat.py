@@ -356,6 +356,7 @@ async def chat_endpoint(
         top_k=request.top_k,
         organization_id=org_id,
         allowed_access_levels=allowed_access_levels,
+        document_id=request.document_id,
     )
 
     # 4. Generation with citations & history
@@ -489,6 +490,7 @@ async def chat_stream_endpoint(
             top_k=request.top_k,
             organization_id=org_id,
             allowed_access_levels=allowed_access_levels,
+            document_id=request.document_id,
         )
 
         # Build citations

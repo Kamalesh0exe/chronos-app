@@ -2,11 +2,9 @@
 
 import React, { useState, useEffect, useRef } from "react";
 import {
-  Send,
   Bot,
   User,
   Sparkles,
-  Clock,
   FileText,
   ChevronDown,
   ChevronUp,
@@ -24,16 +22,22 @@ import {
   MessageSquare,
   Search,
   Loader2,
+  CheckCircle2,
+  ArrowUp,
+  ArrowRight,
+  ShieldCheck,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import {
   chatApi,
-  ChatResponse,
+  documentApi,
+  DocumentItem,
   SourceCitation,
   LatencyBreakdown,
   ConversationItem,
   ChatMessageItem,
 } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import DocumentViewerModal from "@/components/documents/DocumentViewerModal";
 
 interface Message {
@@ -45,7 +49,32 @@ interface Message {
 
 interface ChatInterfaceProps {
   onNavigateToDocs?: () => void;
+  isMainSidebarOpen?: boolean;
+  onOpenMainSidebar?: () => void;
 }
+
+const STARTER_PROMPTS = [
+  {
+    category: "Key Policies & Rules",
+    colorClass: "text-indigo-400 group-hover:text-indigo-300",
+    question: "Summarize the key guidelines and rules covered in our organization documents.",
+  },
+  {
+    category: "Leave & Benefits",
+    colorClass: "text-emerald-400 group-hover:text-emerald-300",
+    question: "What are the eligibility criteria, approval flows, or limits mentioned in our policies?",
+  },
+  {
+    category: "Processes & Standards",
+    colorClass: "text-sky-400 group-hover:text-sky-300",
+    question: "List any operational procedures, timelines, or SLAs documented in our workspace.",
+  },
+  {
+    category: "Quick Lookup",
+    colorClass: "text-amber-400 group-hover:text-amber-300",
+    question: "What important compliance requirements or exceptions should employees keep in mind?",
+  },
+];
 
 function formatRelativeTime(dateStr?: string): string {
   if (!dateStr) return "";
@@ -76,16 +105,21 @@ function preprocessCitations(text: string): string {
   );
 }
 
-export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) {
+export default function ChatInterface({
+  onNavigateToDocs,
+  isMainSidebarOpen = true,
+  onOpenMainSidebar,
+}: ChatInterfaceProps) {
+  const { user } = useAuth();
+  const orgName = user?.organization_name || "Default Workspace";
+  const firstName =
+    (user?.full_name || user?.email?.split("@")[0] || "there").split(" ")[0];
+
   // Messages and Input
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      role: "assistant",
-      content:
-        "Hello! I am **Chronos AI**, your cognitive document intelligence assistant. Ask me anything about your indexed documents in the repository, request summaries, or explore specific details.",
-    },
-  ]);
+  const [messages, setMessages] = useState<Message[]>([]);
   const [query, setQuery] = useState("");
+  const [selectedDocId, setSelectedDocId] = useState<string>("all");
+  const [availableDocs, setAvailableDocs] = useState<DocumentItem[]>([]);
   const [strategy, setStrategy] = useState("hybrid");
   const [useReranker, setUseReranker] = useState(true);
   const [isLoading, setIsLoading] = useState(false);
@@ -114,15 +148,16 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
     documentName: "",
   });
 
-  // Loader Stage State for animated radar
+  // Friendly Loader Stage State for animated radar
   const [loaderStage, setLoaderStage] = useState<number>(0);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const activeTurnRef = useRef<HTMLDivElement | null>(null);
 
   const loaderStages = [
-    "Analyzing query intent & semantic scope...",
-    "Scanning Vector Space & BM25 sparse index...",
-    "Applying FlashRank cross-encoder reranker...",
-    "Synthesizing grounded Chronos AI answer with citations...",
+    "Understanding your question...",
+    "Searching your organization's documents...",
+    "Selecting the most relevant passages...",
+    "Drafting a verified answer with citations...",
   ];
 
   // Cycle loader stages smoothly while loading
@@ -137,16 +172,14 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
     return () => clearInterval(interval);
   }, [isLoading]);
 
-  // Auto-scroll chat to bottom
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  // Keep chat pinned to the top of the newly submitted turn (never auto-scroll down during token streaming)
+  const scrollToTurnTop = () => {
+    setTimeout(() => {
+      activeTurnRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 40);
   };
 
-  useEffect(() => {
-    scrollToBottom();
-  }, [messages, isLoading]);
-
-  // Load conversation threads on mount
+  // Load conversation threads & available documents
   const loadConversations = async () => {
     try {
       const res = await chatApi.listConversations();
@@ -156,9 +189,19 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
     }
   };
 
+  const loadDocuments = async () => {
+    try {
+      const res = await documentApi.list();
+      setAvailableDocs(res.data);
+    } catch {
+      // Non-blocking
+    }
+  };
+
   useEffect(() => {
     loadConversations();
-  }, []);
+    loadDocuments();
+  }, [user]);
 
   // Switch conversation thread
   const handleSelectConversation = async (convId: string) => {
@@ -166,6 +209,7 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
 
     setLoadingHistory(true);
     setActiveConvId(convId);
+    setExpandedSources({});
 
     try {
       const res = await chatApi.getConversation(convId);
@@ -180,16 +224,10 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
           }))
         );
       } else {
-        setMessages([
-          {
-            role: "assistant",
-            content:
-              "Empty conversation thread. Ask any question to begin cognitive analysis!",
-          },
-        ]);
+        setMessages([]);
       }
     } catch (err) {
-      console.error("Failed to fetch conversation details:", err);
+      console.warn("Failed to fetch conversation details:", err);
     } finally {
       setLoadingHistory(false);
     }
@@ -199,13 +237,8 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
   const handleNewChat = () => {
     if (isLoading) return;
     setActiveConvId("");
-    setMessages([
-      {
-        role: "assistant",
-        content:
-          "Hello! I am **Chronos AI**, your cognitive document intelligence assistant. Started a fresh conversation thread. Ask me anything about your indexed documents in the repository!",
-      },
-    ]);
+    setMessages([]);
+    setExpandedSources({});
   };
 
   // Delete a conversation thread
@@ -218,7 +251,7 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
         handleNewChat();
       }
     } catch (err) {
-      console.error("Failed to delete conversation:", err);
+      console.warn("Failed to delete conversation:", err);
     }
   };
 
@@ -240,11 +273,11 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
       );
       setEditingConvId(null);
     } catch (err) {
-      console.error("Failed to rename conversation:", err);
+      console.warn("Failed to rename conversation:", err);
     }
   };
 
-  // Toggle sources view on assistant message
+  // Toggle sources details
   const toggleSources = (idx: number) => {
     setExpandedSources((prev) => ({ ...prev, [idx]: !prev[idx] }));
   };
@@ -265,22 +298,21 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
     });
   };
 
-  // Send message with streaming
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!query.trim() || isLoading) return;
+  // Submit query (used by form submit and starter prompt cards)
+  const submitQuery = async (rawQuery: string) => {
+    const userQuery = rawQuery.trim();
+    if (!userQuery || isLoading) return;
 
-    const userQuery = query.trim();
     const userMessage: Message = { role: "user", content: userQuery };
     setQuery("");
     setIsLoading(true);
 
-    // Append user message and empty assistant message placeholder
     setMessages((prev) => [
       ...prev,
       userMessage,
       { role: "assistant", content: "", sources: [] },
     ]);
+    scrollToTurnTop();
 
     try {
       await chatApi.streamMessage(
@@ -292,7 +324,6 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
           onMetadata: (meta) => {
             if (meta.conversation_id && meta.conversation_id !== activeConvId) {
               setActiveConvId(meta.conversation_id);
-              // Refresh conversation threads list so the new thread appears
               loadConversations();
             }
             setMessages((prev) => {
@@ -337,7 +368,8 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
             }
             loadConversations();
           },
-        }
+        },
+        selectedDocId
       );
     } catch (err: any) {
       setMessages((prev) => {
@@ -347,9 +379,9 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
           ...prev.slice(0, lastIdx),
           {
             ...prev[lastIdx],
-            content: `Error connecting to backend: ${
-              err.message || "Unknown error"
-            }. Please ensure the backend neural service is operational.`,
+            content: `Unable to reach the knowledge assistant right now: ${
+              err.message || "Connection error"
+            }. Please try again in a moment.`,
           },
         ];
       });
@@ -358,34 +390,41 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
     }
   };
 
+  const handleSend = (e: React.FormEvent) => {
+    e.preventDefault();
+    submitQuery(query);
+  };
+
   const filteredConversations = conversations.filter((c) =>
     c.title.toLowerCase().includes(threadSearch.toLowerCase())
   );
 
+  const selectedDocObj = availableDocs.find((d) => d.id === selectedDocId);
+
   return (
-    <div className="flex h-[calc(100vh-140px)] min-h-[640px] bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden relative">
+    <div className="flex h-full w-full bg-[#090c15] overflow-hidden relative">
       {/* ======================================================== */}
       {/* 1. SLIDING CONVERSATION THREADS DRAWER (LEFT PANEL)      */}
       {/* ======================================================== */}
       <aside
-        className={`bg-slate-950 border-r border-slate-800/90 flex flex-col transition-all duration-300 ease-in-out shrink-0 select-none z-10 overflow-hidden ${
+        className={`bg-[#0c101d] border-r border-[#1e2742] flex flex-col transition-all duration-300 ease-in-out shrink-0 select-none z-10 overflow-hidden ${
           isThreadsOpen
             ? "w-72 min-w-[18rem] max-w-[18rem] opacity-100"
             : "w-0 min-w-0 max-w-0 border-r-0 opacity-0 pointer-events-none"
         }`}
       >
         <div className="w-72 flex flex-col h-full shrink-0">
-          {/* Drawer Header & "+ New Chat" */}
-          <div className="p-3.5 border-b border-slate-800/80 space-y-2.5">
+          {/* Drawer Header & "+ New Conversation" */}
+          <div className="p-3.5 border-b border-[#1e2742] space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold tracking-wider uppercase text-slate-400 flex items-center gap-1.5">
+              <span className="text-[11px] font-semibold tracking-wider uppercase text-slate-400 flex items-center gap-1.5">
                 <MessageSquare className="w-3.5 h-3.5 text-indigo-400" />
-                <span>Chat Threads</span>
+                <span>Conversations</span>
               </span>
               <button
                 type="button"
                 onClick={() => setIsThreadsOpen(false)}
-                className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                className="p-1.5 text-slate-400 hover:text-white hover:bg-[#161e33] rounded-lg transition-colors cursor-pointer"
                 title="Collapse chat threads"
               >
                 <PanelLeftClose className="w-4 h-4" />
@@ -395,10 +434,10 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
             <button
               onClick={handleNewChat}
               disabled={isLoading}
-              className="w-full py-2.5 px-3.5 rounded-xl bg-gradient-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-400 text-white font-medium text-xs flex items-center justify-center gap-2 shadow-lg shadow-indigo-500/20 transition-all cursor-pointer disabled:opacity-50"
+              className="w-full py-2.5 px-3.5 rounded-xl bg-[#101626] hover:bg-[#161e33] border border-[#1e2742] hover:border-[#2e3b63] text-white font-medium text-xs flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer disabled:opacity-50"
             >
-              <Plus className="w-4 h-4" />
-              <span>New Chat Thread</span>
+              <Plus className="w-3.5 h-3.5 text-indigo-400" />
+              <span>New Conversation</span>
             </button>
 
             {/* Quick Search Threads */}
@@ -409,8 +448,8 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
                   type="text"
                   value={threadSearch}
                   onChange={(e) => setThreadSearch(e.target.value)}
-                  placeholder="Search threads..."
-                  className="w-full bg-slate-900 border border-slate-800/80 rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-slate-300 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                  placeholder="Search conversations..."
+                  className="w-full bg-[#101626] border border-[#1e2742] rounded-lg pl-8 pr-2.5 py-1.5 text-xs text-slate-300 placeholder-slate-500 focus:outline-none focus:border-indigo-500"
                 />
               </div>
             )}
@@ -426,8 +465,8 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
             ) : filteredConversations.length === 0 ? (
               <div className="text-center py-8 px-4 text-xs text-slate-500 space-y-1">
                 <MessageSquare className="w-6 h-6 mx-auto text-slate-600 mb-2 opacity-60" />
-                <p className="font-medium text-slate-400">No chat threads yet</p>
-                <p className="text-[11px]">Click "New Chat Thread" to start analyzing documents.</p>
+                <p className="font-medium text-slate-400">No conversations yet</p>
+                <p className="text-[11px]">Ask a question to start a new thread.</p>
               </div>
             ) : (
               filteredConversations.map((conv) => {
@@ -440,8 +479,8 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
                     onClick={() => handleSelectConversation(conv.id)}
                     className={`group relative p-2.5 rounded-xl border cursor-pointer transition-all ${
                       isActive
-                        ? "bg-indigo-600/15 border-indigo-500/40 text-white shadow-sm"
-                        : "bg-slate-950/40 border-slate-800/50 hover:bg-slate-900 hover:border-slate-700/80 text-slate-300"
+                        ? "bg-indigo-500/15 border-indigo-500/35 text-white shadow-sm"
+                        : "bg-transparent border-transparent hover:bg-[#101626] hover:border-[#1e2742] text-slate-300"
                     }`}
                   >
                     {isEditing ? (
@@ -458,18 +497,18 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
                             if (e.key === "Escape") setEditingConvId(null);
                           }}
                           autoFocus
-                          className="flex-1 bg-slate-900 border border-indigo-500 rounded px-2 py-1 text-xs text-white focus:outline-none"
+                          className="flex-1 bg-[#101626] border border-indigo-500 rounded px-2 py-1 text-xs text-white focus:outline-none"
                         />
                         <button
                           onClick={(e) => handleSaveRename(e, conv.id)}
-                          className="p-1 text-emerald-400 hover:bg-slate-800 rounded"
+                          className="p-1 text-emerald-400 hover:bg-[#161e33] rounded"
                           title="Save"
                         >
                           <Check className="w-3.5 h-3.5" />
                         </button>
                         <button
                           onClick={() => setEditingConvId(null)}
-                          className="p-1 text-slate-400 hover:bg-slate-800 rounded"
+                          className="p-1 text-slate-400 hover:bg-[#161e33] rounded"
                           title="Cancel"
                         >
                           <X className="w-3.5 h-3.5" />
@@ -479,8 +518,8 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
                       <div>
                         <div className="flex items-center justify-between gap-1">
                           <span
-                            className={`text-xs font-semibold truncate flex-1 ${
-                              isActive ? "text-indigo-200" : "text-slate-300"
+                            className={`text-xs font-medium truncate flex-1 ${
+                              isActive ? "text-white" : "text-slate-300"
                             }`}
                             title={conv.title}
                           >
@@ -491,14 +530,14 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
                           <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
                             <button
                               onClick={(e) => handleStartRename(e, conv)}
-                              className="p-1 text-slate-400 hover:text-indigo-300 hover:bg-slate-800 rounded"
+                              className="p-1 text-slate-400 hover:text-indigo-300 hover:bg-[#161e33] rounded"
                               title="Rename thread"
                             >
                               <Edit2 className="w-3 h-3" />
                             </button>
                             <button
                               onClick={(e) => handleDeleteConversation(e, conv.id)}
-                              className="p-1 text-slate-400 hover:text-rose-400 hover:bg-slate-800 rounded"
+                              className="p-1 text-slate-400 hover:text-rose-400 hover:bg-[#161e33] rounded"
                               title="Delete thread"
                             >
                               <Trash2 className="w-3 h-3" />
@@ -509,7 +548,7 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
                         <div className="flex items-center justify-between text-[10px] text-slate-500 mt-1">
                           <span>{formatRelativeTime(conv.updated_at || conv.created_at)}</span>
                           {conv.message_count > 0 && (
-                            <span className="px-1.5 py-0.2 rounded bg-slate-800 text-slate-400 font-mono">
+                            <span className="px-1.5 py-0.5 rounded bg-[#161e33] text-slate-400">
                               {conv.message_count} msgs
                             </span>
                           )}
@@ -527,14 +566,27 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
       {/* ======================================================== */}
       {/* 2. MAIN CHAT AREA                                        */}
       {/* ======================================================== */}
-      <div className="flex-1 flex flex-col h-full overflow-hidden bg-slate-900">
-        {/* Top Header Bar */}
-        <div className="flex items-center justify-between px-5 py-3.5 bg-slate-950 border-b border-slate-800 text-sm shrink-0">
-          <div className="flex items-center gap-3">
+      <div className="flex-1 flex flex-col h-full overflow-hidden bg-[#090c15]">
+        {/* Top Chat Bar */}
+        <div className="flex items-center justify-between px-5 py-3 bg-[#0c101d]/80 border-b border-[#1e2742] text-sm shrink-0">
+          <div className="flex items-center gap-2.5">
+            {!isMainSidebarOpen && onOpenMainSidebar && (
+              <button
+                type="button"
+                onClick={onOpenMainSidebar}
+                className="p-1.5 text-slate-400 hover:text-white hover:bg-[#161e33] rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-medium border border-[#1e2742]"
+                title="Expand Chronos sidebar"
+              >
+                <PanelLeftOpen className="w-4 h-4 text-indigo-400" />
+                <span className="hidden sm:inline">Menu</span>
+              </button>
+            )}
+
             {!isThreadsOpen && (
               <button
+                type="button"
                 onClick={() => setIsThreadsOpen(true)}
-                className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-medium border border-slate-800"
+                className="p-1.5 text-slate-400 hover:text-white hover:bg-[#161e33] rounded-lg transition-colors cursor-pointer flex items-center gap-1.5 text-xs font-medium border border-[#1e2742]"
                 title="Open threads panel"
               >
                 <PanelLeftOpen className="w-4 h-4 text-indigo-400" />
@@ -543,28 +595,26 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
             )}
 
             <div className="flex items-center gap-2">
-              <Sparkles className="w-5 h-5 text-indigo-400" />
-              <span className="font-semibold text-slate-200">Chronos Cognitive Engine</span>
+              <Sparkles className="w-4 h-4 text-indigo-400" />
+              <span className="font-semibold text-slate-100 text-[13px] sm:text-sm">
+                Company Knowledge Assistant
+              </span>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5">
-            {/* Strategy Indicator Pill */}
-            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-400 font-mono">
-              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse" />
-              {strategy === "hybrid"
-                ? "Hybrid RRF"
-                : strategy === "vector"
-                ? "Dense Vector"
-                : "BM25 Sparse"}
-              {useReranker && " + FlashRank"}
+            {/* Friendly Verified Document Search Pill */}
+            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[11px] font-medium text-emerald-300">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Verified Document Search</span>
             </span>
 
-            {/* Developer / Advanced Settings Gear Button */}
+            {/* Search Options / Preferences Gear */}
             <button
+              type="button"
               onClick={() => setIsSettingsOpen(true)}
-              className="p-1.5 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-lg border border-slate-700/80 transition-colors"
-              title="Advanced Pipeline Settings"
+              className="p-1.5 text-slate-400 hover:text-slate-200 hover:bg-[#161e33] rounded-lg border border-[#1e2742] transition-colors cursor-pointer"
+              title="Search Preferences"
             >
               <Settings className="w-4 h-4" />
             </button>
@@ -572,339 +622,442 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
         </div>
 
         {/* Messages Scroll Area */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6 custom-scrollbar">
-          {messages.map((msg, i) => (
-            <div
-              key={i}
-              className={`flex gap-3.5 animate-fade-in-scale ${
-                msg.role === "user" ? "justify-end" : "justify-start"
-              }`}
-            >
-              {msg.role === "assistant" && (
-                <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-indigo-600/30 to-purple-600/30 border border-indigo-500/40 flex items-center justify-center text-indigo-300 shrink-0 shadow-md">
-                  <Bot className="w-5 h-5" />
-                </div>
-              )}
-
-              <div className={`max-w-[82%] ${msg.role === "user" ? "items-end" : "items-start"}`}>
-                <div
-                  className={`p-4 rounded-2xl text-sm leading-relaxed shadow-lg ${
-                    msg.role === "user"
-                      ? "bg-indigo-600 text-white rounded-tr-none"
-                      : "bg-slate-800/90 border border-slate-700/60 text-slate-200 rounded-tl-none"
-                  }`}
-                >
-                  {msg.role === "assistant" ? (
-                    <div className="text-slate-200 text-sm leading-relaxed">
-                      {msg.content ? (
-                        <ReactMarkdown
-                          components={{
-                            p: ({ children }) => (
-                              <p className="mb-2.5 last:mb-0 leading-relaxed text-slate-200">
-                                {children}
-                              </p>
-                            ),
-                            strong: ({ children }) => (
-                              <strong className="font-semibold text-white">{children}</strong>
-                            ),
-                            em: ({ children }) => (
-                              <em className="italic text-slate-300">{children}</em>
-                            ),
-                            ul: ({ children }) => (
-                              <ul className="list-disc pl-5 my-2.5 space-y-1 text-slate-200">
-                                {children}
-                              </ul>
-                            ),
-                            ol: ({ children }) => (
-                              <ol className="list-decimal pl-5 my-2.5 space-y-1 text-slate-200">
-                                {children}
-                              </ol>
-                            ),
-                            li: ({ children }) => (
-                              <li className="leading-relaxed pl-0.5">{children}</li>
-                            ),
-                            h1: ({ children }) => (
-                              <h1 className="text-base font-bold text-white mt-3 mb-1.5 border-b border-slate-700 pb-1">
-                                {children}
-                              </h1>
-                            ),
-                            h2: ({ children }) => (
-                              <h2 className="text-sm font-bold text-white mt-2.5 mb-1">
-                                {children}
-                              </h2>
-                            ),
-                            h3: ({ children }) => (
-                              <h3 className="text-sm font-semibold text-indigo-300 mt-2 mb-1">
-                                {children}
-                              </h3>
-                            ),
-                            blockquote: ({ children }) => (
-                              <blockquote className="border-l-2 border-indigo-500 pl-3 my-2 italic text-slate-400 bg-slate-900/40 py-1 rounded-r">
-                                {children}
-                              </blockquote>
-                            ),
-                            code: ({ children }) => (
-                              <code className="bg-slate-950 text-indigo-300 px-1.5 py-0.5 rounded text-xs font-mono border border-slate-800">
-                                {children}
-                              </code>
-                            ),
-                            // INTERACTIVE CITATION HYPERLINKS
-                            a: ({ href, children }) => {
-                              if (href?.startsWith("#cite-")) {
-                                const parts = href.replace("#cite-", "").split("-");
-                                const srcIdx = parseInt(parts[0], 10) - 1;
-                                const pageNumber = parts[1] ? parseInt(parts[1], 10) : undefined;
-                                const source = msg.sources && msg.sources[srcIdx];
-
-                                return (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      if (source) {
-                                        handleOpenDocViewer({
-                                          documentId:
-                                            source.metadata?.document_id ||
-                                            source.chunk_id ||
-                                            "",
-                                          documentName: source.document_name,
-                                          chunkId: source.chunk_id,
-                                          pageNumber:
-                                            pageNumber || source.metadata?.page_number || 1,
-                                        });
-                                      }
-                                    }}
-                                    className="inline-flex items-center gap-1 mx-1 px-2 py-0.5 rounded-md bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-500/50 text-indigo-200 hover:text-white text-xs font-semibold cursor-pointer transition-all hover:scale-105 active:scale-95 shadow-sm align-baseline"
-                                    title={
-                                      source
-                                        ? `Open ${source.document_name} at referenced passage`
-                                        : "View Source Passage"
-                                    }
-                                  >
-                                    <FileText className="w-3 h-3 text-indigo-400" />
-                                    <span>{children}</span>
-                                    <ExternalLink className="w-2.5 h-2.5 text-indigo-400 opacity-80" />
-                                  </button>
-                                );
-                              }
-                              return (
-                                <a
-                                  href={href}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="text-indigo-400 underline hover:text-indigo-300"
-                                >
-                                  {children}
-                                </a>
-                              );
-                            },
-                          }}
-                        >
-                          {preprocessCitations(msg.content)}
-                        </ReactMarkdown>
-                      ) : (
-                        /* Pulsing dots indicator while first token is awaiting */
-                        <div className="flex items-center gap-2 py-1">
-                          <span className="w-2 h-2 rounded-full bg-indigo-400 animate-ping" />
-                          <span className="text-slate-400 italic text-xs">
-                            Chronos cognitive synthesis in progress...
-                          </span>
-                        </div>
-                      )}
-
-                      {/* Streaming cursor */}
-                      {isLoading && i === messages.length - 1 && msg.content && (
-                        <span className="inline-block w-1.5 h-3.5 ml-1 bg-indigo-400 animate-pulse rounded-sm align-middle" />
-                      )}
-                    </div>
-                  ) : (
-                    <p className="whitespace-pre-wrap">{msg.content}</p>
+        <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 custom-scrollbar">
+          <div className="max-w-3xl mx-auto space-y-6">
+            {/* Zero-State Hero Greeting (Centered Executive SaaS Style) */}
+            {messages.length === 0 && !loadingHistory && (
+              <div className="pt-4 pb-2 space-y-8 animate-fade-in-scale">
+                <div className="text-center max-w-xl mx-auto space-y-3">
+                  <div className="w-12 h-12 rounded-2xl brand-badge flex items-center justify-center text-white mx-auto mb-4">
+                    <Sparkles className="w-6 h-6" />
+                  </div>
+                  <h1 className="text-2xl sm:text-[26px] font-semibold tracking-tight text-white">
+                    How can I help you today, {firstName}?
+                  </h1>
+                  <p className="text-sm text-slate-400 leading-relaxed">
+                    Ask questions about <strong className="text-slate-200 font-medium">{orgName}</strong>{" "}
+                    documents, policies, and reports. Answers are grounded in your workspace files with clickable page citations.
+                  </p>
+                  {availableDocs.length === 0 && onNavigateToDocs && (
+                    <button
+                      type="button"
+                      onClick={onNavigateToDocs}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-xs font-medium text-indigo-300 transition-colors cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Upload Documents to Get Started</span>
+                    </button>
                   )}
                 </div>
 
-                {/* Latency Breakdown Pill */}
-                {msg.latency && (
-                  <div className="flex items-center gap-2 mt-2 text-[11px] text-slate-400">
-                    <Clock className="w-3.5 h-3.5 text-slate-500" />
-                    <span>
-                      Total:{" "}
-                      <span className="text-slate-200 font-mono">{msg.latency.total_ms}ms</span>{" "}
-                      (Retrieval: {msg.latency.retrieval_ms}ms, Rerank: {msg.latency.rerank_ms}ms,
-                      Gen: {msg.latency.generation_ms}ms)
-                    </span>
-                  </div>
-                )}
-
-                {/* Retrieved Sources Section with "View in Document ↗" Buttons */}
-                {msg.sources && msg.sources.length > 0 ? (
-                  <div className="mt-3">
+                {/* Natural-Language Starter Cards (2x2 Grid) */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
+                  {STARTER_PROMPTS.map((item, idx) => (
                     <button
-                      onClick={() => toggleSources(i)}
-                      className="flex items-center gap-1.5 text-xs font-medium text-indigo-400 hover:text-indigo-300 transition-colors cursor-pointer"
+                      key={idx}
+                      type="button"
+                      onClick={() => submitQuery(item.question)}
+                      className="prompt-card text-left p-4 rounded-2xl space-y-1.5 cursor-pointer group"
                     >
-                      <FileText className="w-3.5 h-3.5" />
-                      <span>{msg.sources.length} Verified Source(s)</span>
-                      {expandedSources[i] ? (
-                        <ChevronUp className="w-3.5 h-3.5" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      )}
+                      <div className="flex items-center justify-between">
+                        <span className={`text-xs font-medium ${item.colorClass}`}>
+                          {item.category}
+                        </span>
+                        <ArrowRight className="w-4 h-4 text-slate-500 group-hover:text-indigo-400 group-hover:translate-x-0.5 transition-all" />
+                      </div>
+                      <div className="text-sm font-medium text-slate-100 leading-snug">
+                        {item.question}
+                      </div>
                     </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
-                    {expandedSources[i] && (
-                      <div className="mt-2 space-y-2">
-                        {msg.sources.map((src, sIdx) => {
-                          const pageNum = src.metadata?.page_number || 1;
-                          const docId = src.metadata?.document_id || src.chunk_id;
+            {/* Message Turns */}
+            {messages.map((msg, i) => {
+              const hasSources = Boolean(msg.sources && msg.sources.length > 0);
 
-                          return (
-                            <div
-                              key={sIdx}
-                              className="p-3 bg-slate-950/90 border border-slate-800 rounded-xl text-xs space-y-2 hover:border-slate-700 transition-colors"
-                            >
-                              <div className="flex items-center justify-between text-slate-300 font-semibold">
-                                <div className="flex items-center gap-2 truncate max-w-sm">
-                                  <FileText className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                                  <span className="truncate">{src.document_name}</span>
-                                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] text-slate-400">
-                                    Page {pageNum}
-                                  </span>
-                                </div>
-                                <span className="text-emerald-400 font-mono text-[11px]">
-                                  Score: {src.score}
-                                </span>
-                              </div>
+              return (
+                <div
+                  key={i}
+                  ref={i === messages.length - 2 && msg.role === "user" ? activeTurnRef : undefined}
+                  className={`flex gap-3.5 animate-fade-in-scale scroll-mt-4 ${
+                    msg.role === "user" ? "justify-end" : "items-start"
+                  }`}
+                >
+                  {msg.role === "assistant" && (
+                    <div className="w-8 h-8 rounded-xl brand-badge flex items-center justify-center text-white shrink-0 mt-0.5">
+                      <Sparkles className="w-4 h-4" />
+                    </div>
+                  )}
 
-                              <p className="text-slate-400 leading-relaxed line-clamp-3">
-                                {src.content_preview}
-                              </p>
+                  <div
+                    className={`${
+                      msg.role === "user" ? "max-w-xl" : "flex-1 min-w-0 space-y-3"
+                    }`}
+                  >
+                    <div
+                      className={`px-5 py-3.5 rounded-2xl text-sm leading-relaxed shadow-sm ${
+                        msg.role === "user"
+                          ? "bg-indigo-600/25 border border-indigo-500/35 text-white rounded-tr-sm"
+                          : "bg-[#101626] border border-[#1e2742] text-slate-200 rounded-tl-sm"
+                      }`}
+                    >
+                      {msg.role === "assistant" ? (
+                        <div className="text-slate-200 text-sm leading-relaxed">
+                          {msg.content ? (
+                            <ReactMarkdown
+                              components={{
+                                p: ({ children }) => (
+                                  <p className="mb-2.5 last:mb-0 leading-relaxed text-slate-200">
+                                    {children}
+                                  </p>
+                                ),
+                                strong: ({ children }) => (
+                                  <strong className="font-semibold text-white">{children}</strong>
+                                ),
+                                em: ({ children }) => (
+                                  <em className="italic text-slate-300">{children}</em>
+                                ),
+                                ul: ({ children }) => (
+                                  <ul className="list-disc pl-5 my-2.5 space-y-1.5 text-slate-200">
+                                    {children}
+                                  </ul>
+                                ),
+                                ol: ({ children }) => (
+                                  <ol className="list-decimal pl-5 my-2.5 space-y-1.5 text-slate-200">
+                                    {children}
+                                  </ol>
+                                ),
+                                li: ({ children }) => (
+                                  <li className="leading-relaxed pl-0.5">{children}</li>
+                                ),
+                                h1: ({ children }) => (
+                                  <h1 className="text-base font-bold text-white mt-3 mb-1.5 border-b border-[#1e2742] pb-1">
+                                    {children}
+                                  </h1>
+                                ),
+                                h2: ({ children }) => (
+                                  <h2 className="text-sm font-bold text-white mt-2.5 mb-1">
+                                    {children}
+                                  </h2>
+                                ),
+                                h3: ({ children }) => (
+                                  <h3 className="text-sm font-semibold text-indigo-300 mt-2 mb-1">
+                                    {children}
+                                  </h3>
+                                ),
+                                blockquote: ({ children }) => (
+                                  <blockquote className="border-l-2 border-indigo-500 pl-3 my-2 italic text-slate-400 bg-[#090c15]/50 py-1 rounded-r">
+                                    {children}
+                                  </blockquote>
+                                ),
+                                code: ({ children }) => (
+                                  <code className="bg-[#090c15] text-indigo-300 px-1.5 py-0.5 rounded text-xs font-mono border border-[#1e2742]">
+                                    {children}
+                                  </code>
+                                ),
+                                // INTERACTIVE CITATION HYPERLINKS
+                                a: ({ href, children }) => {
+                                  if (href?.startsWith("#cite-")) {
+                                    const parts = href.replace("#cite-", "").split("-");
+                                    const srcIdx = parseInt(parts[0], 10) - 1;
+                                    const pageNumber = parts[1]
+                                      ? parseInt(parts[1], 10)
+                                      : undefined;
+                                    const source = msg.sources && msg.sources[srcIdx];
 
-                              {/* Clickable Popup Trigger for Exact Document Chunk */}
-                              <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between">
-                                <span className="text-[10px] text-slate-500 font-mono">
-                                  Chunk ID: {src.chunk_id.slice(0, 8)}...
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleOpenDocViewer({
-                                      documentId: docId,
-                                      documentName: src.document_name,
-                                      chunkId: src.chunk_id,
-                                      pageNumber: pageNum,
-                                    })
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          if (source) {
+                                            handleOpenDocViewer({
+                                              documentId:
+                                                source.metadata?.document_id ||
+                                                source.chunk_id ||
+                                                "",
+                                              documentName: source.document_name,
+                                              chunkId: source.chunk_id,
+                                              pageNumber:
+                                                pageNumber ||
+                                                source.metadata?.page_number ||
+                                                1,
+                                            });
+                                          }
+                                        }}
+                                        className="inline-flex items-center gap-1 mx-1 px-2 py-0.5 rounded-full bg-indigo-500/20 hover:bg-indigo-500/35 border border-indigo-500/40 text-indigo-200 hover:text-white text-[11px] font-medium cursor-pointer transition-all align-baseline"
+                                        title={
+                                          source
+                                            ? `Open ${source.document_name} at referenced passage`
+                                            : "View Source Passage"
+                                        }
+                                      >
+                                        <FileText className="w-3 h-3 text-indigo-300" />
+                                        <span>{children}</span>
+                                        <ExternalLink className="w-2.5 h-2.5 text-indigo-300 opacity-80" />
+                                      </button>
+                                    );
                                   }
-                                  className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-300 hover:text-white transition-all text-[11px] font-medium cursor-pointer"
-                                >
-                                  <span>View in Document</span>
-                                  <ExternalLink className="w-3 h-3" />
-                                </button>
-                              </div>
+                                  return (
+                                    <a
+                                      href={href}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="text-indigo-400 underline hover:text-indigo-300"
+                                    >
+                                      {children}
+                                    </a>
+                                  );
+                                },
+                              }}
+                            >
+                              {preprocessCitations(msg.content)}
+                            </ReactMarkdown>
+                          ) : (
+                            <div className="flex items-center gap-2 py-1">
+                              <span className="w-2 h-2 rounded-full bg-indigo-400 animate-ping" />
+                              <span className="text-slate-400 italic text-xs">
+                                Checking workspace documents...
+                              </span>
                             </div>
-                          );
-                        })}
+                          )}
+
+                          {/* Streaming cursor */}
+                          {isLoading && i === messages.length - 1 && msg.content && (
+                            <span className="inline-block w-1.5 h-3.5 ml-1 bg-indigo-400 animate-pulse rounded-sm align-middle" />
+                          )}
+                        </div>
+                      ) : (
+                        <p className="whitespace-pre-wrap">{msg.content}</p>
+                      )}
+                    </div>
+
+                    {/* Verified from Workspace Docs Badge & Clickable Source Chips (ONLY when actual sources are cited) */}
+                    {msg.role === "assistant" && hasSources && msg.sources && (
+                      <div className="space-y-2.5 pl-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[11px] font-medium text-emerald-300">
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>Verified from Workspace Docs</span>
+                          </span>
+
+                          {msg.sources.map((src, sIdx) => {
+                            const pageNum = src.metadata?.page_number || 1;
+                            const docId = src.metadata?.document_id || src.chunk_id;
+
+                            return (
+                              <button
+                                key={sIdx}
+                                type="button"
+                                onClick={() =>
+                                  handleOpenDocViewer({
+                                    documentId: docId,
+                                    documentName: src.document_name,
+                                    chunkId: src.chunk_id,
+                                    pageNumber: pageNum,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-500/10 hover:bg-indigo-500/25 border border-indigo-500/30 hover:border-indigo-400/50 text-indigo-200 hover:text-white text-[11px] font-medium transition-all cursor-pointer"
+                                title={`Open ${src.document_name} (Page ${pageNum})`}
+                              >
+                                <span className="w-4 h-4 rounded-full bg-indigo-500/30 text-indigo-200 flex items-center justify-center text-[10px] font-semibold">
+                                  {sIdx + 1}
+                                </span>
+                                <span className="truncate max-w-[160px]">{src.document_name}</span>
+                                <span className="text-indigo-300/80">· p. {pageNum}</span>
+                              </button>
+                            );
+                          })}
+
+                          <button
+                            type="button"
+                            onClick={() => toggleSources(i)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-400 hover:text-slate-200 transition-colors cursor-pointer"
+                          >
+                            <span>{expandedSources[i] ? "Hide excerpts" : "Show excerpts"}</span>
+                            {expandedSources[i] ? (
+                              <ChevronUp className="w-3 h-3" />
+                            ) : (
+                              <ChevronDown className="w-3 h-3" />
+                            )}
+                          </button>
+                        </div>
+
+                        {expandedSources[i] && (
+                          <div className="space-y-2 pt-1">
+                            {msg.sources.map((src, sIdx) => {
+                              const pageNum = src.metadata?.page_number || 1;
+                              const docId = src.metadata?.document_id || src.chunk_id;
+
+                              return (
+                                <div
+                                  key={sIdx}
+                                  className="p-3 bg-[#101626] border border-[#1e2742] rounded-xl text-xs space-y-2 hover:border-[#2e3b63] transition-colors"
+                                >
+                                  <div className="flex items-center justify-between text-slate-200 font-medium">
+                                    <div className="flex items-center gap-2 truncate max-w-sm">
+                                      <FileText className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                                      <span className="truncate">{src.document_name}</span>
+                                      <span className="px-1.5 py-0.5 rounded bg-[#161e33] text-[10px] text-slate-400">
+                                        Page {pageNum}
+                                      </span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleOpenDocViewer({
+                                          documentId: docId,
+                                          documentName: src.document_name,
+                                          chunkId: src.chunk_id,
+                                          pageNumber: pageNum,
+                                        })
+                                      }
+                                      className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/15 hover:bg-indigo-500/30 border border-indigo-500/35 text-indigo-300 hover:text-white transition-all text-[11px] font-medium cursor-pointer"
+                                    >
+                                      <span>Open Page</span>
+                                      <ExternalLink className="w-3 h-3" />
+                                    </button>
+                                  </div>
+
+                                  <p className="text-slate-400 leading-relaxed line-clamp-3">
+                                    {src.content_preview}
+                                  </p>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
-                ) : (
-                  msg.role === "assistant" &&
-                  i > 0 &&
-                  msg.content && (
-                    <div className="flex items-center gap-1.5 mt-2.5 text-xs text-indigo-400/90 font-medium">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Document Domain Grounding Verified</span>
+
+                  {msg.role === "user" && (
+                    <div className="w-8 h-8 rounded-full bg-[#161e33] border border-[#2e3b63] flex items-center justify-center text-slate-200 shrink-0 mt-0.5">
+                      <User className="w-4 h-4" />
                     </div>
-                  )
-                )}
-              </div>
-
-              {msg.role === "user" && (
-                <div className="w-9 h-9 rounded-xl bg-slate-700 flex items-center justify-center text-slate-200 shrink-0 shadow-md">
-                  <User className="w-5 h-5" />
+                  )}
                 </div>
-              )}
-            </div>
-          ))}
+              );
+            })}
 
-          {/* ======================================================== */}
-          {/* 3. HIGH-END ANIMATED NEURAL RADAR LOADER                */}
-          {/* ======================================================== */}
-          {isLoading && !messages[messages.length - 1]?.content && (
-            <div className="flex gap-4 items-start p-4 rounded-2xl bg-slate-950/60 border border-slate-800/80 animate-fade-in-scale">
-              {/* Radar Pulse Icon */}
-              <div className="relative w-10 h-10 shrink-0 flex items-center justify-center">
-                <div className="absolute inset-0 rounded-full border border-indigo-500/40 animate-radar-ping"></div>
-                <div className="absolute inset-1 rounded-full border-2 border-indigo-400 border-t-transparent animate-radar-sweep"></div>
-                <div className="w-8 h-8 rounded-lg bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
-                  <Bot className="w-4 h-4 animate-pulse" />
-                </div>
-              </div>
-
-              <div className="space-y-1.5 min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-slate-200">
-                    Chronos Neural Retrieval
-                  </span>
-                  <span className="flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-ping"></span>
-                    <span>Multi-Stage Pipeline</span>
-                  </span>
+            {/* ======================================================== */}
+            {/* 3. FRIENDLY ANIMATED KNOWLEDGE RADAR LOADER              */}
+            {/* ======================================================== */}
+            {isLoading && !messages[messages.length - 1]?.content && (
+              <div className="flex gap-4 items-start p-4 rounded-2xl bg-[#101626] border border-[#1e2742] animate-fade-in-scale">
+                {/* Radar Pulse Icon */}
+                <div className="relative w-10 h-10 shrink-0 flex items-center justify-center">
+                  <div className="absolute inset-0 rounded-full border border-indigo-500/40 animate-radar-ping" />
+                  <div className="absolute inset-1 rounded-full border-2 border-indigo-400 border-t-transparent animate-radar-sweep" />
+                  <div className="w-8 h-8 rounded-lg bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
+                    <Bot className="w-4 h-4 animate-pulse" />
+                  </div>
                 </div>
 
-                {/* Animated cycling stage text */}
-                <p className="text-xs text-indigo-300/90 transition-all duration-300 font-mono">
-                  {loaderStages[loaderStage]}
-                </p>
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-200">
+                      Searching Knowledge Base
+                    </span>
+                    <span className="flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-ping" />
+                      <span>Workspace Docs</span>
+                    </span>
+                  </div>
 
-                {/* Subtle skeleton pulse */}
-                <div className="flex gap-2 pt-1">
-                  <div className="h-1.5 w-16 bg-slate-800 rounded-full animate-pulse"></div>
-                  <div className="h-1.5 w-24 bg-indigo-500/30 rounded-full animate-pulse [animation-delay:0.2s]"></div>
-                  <div className="h-1.5 w-12 bg-slate-800 rounded-full animate-pulse [animation-delay:0.4s]"></div>
+                  <p className="text-xs text-indigo-300/90 transition-all duration-300">
+                    {loaderStages[loaderStage]}
+                  </p>
+
+                  <div className="flex gap-2 pt-1">
+                    <div className="h-1.5 w-16 bg-[#1e2742] rounded-full animate-pulse" />
+                    <div className="h-1.5 w-24 bg-indigo-500/30 rounded-full animate-pulse [animation-delay:0.2s]" />
+                    <div className="h-1.5 w-12 bg-[#1e2742] rounded-full animate-pulse [animation-delay:0.4s]" />
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            )}
 
-          <div ref={messagesEndRef} />
+            <div ref={messagesEndRef} />
+          </div>
         </div>
 
-        {/* Input Form */}
-        <form
-          onSubmit={handleSend}
-          className="p-4 bg-slate-950 border-t border-slate-800 flex gap-3 shrink-0"
-        >
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Ask a question about your uploaded documents..."
-            disabled={isLoading}
-            className="flex-1 bg-slate-900 border border-slate-800 rounded-xl px-4 py-2.5 text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
-          />
-          <button
-            type="submit"
-            disabled={isLoading || !query.trim()}
-            className="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white px-5 py-2.5 rounded-xl flex items-center gap-2 text-sm font-medium transition-all shadow-lg shadow-indigo-600/20 cursor-pointer"
+        {/* ======================================================== */}
+        {/* 4. FLOATING COMPOSER INPUT BOX WITH FILTER PILL          */}
+        {/* ======================================================== */}
+        <div className="px-4 sm:px-8 pb-4 pt-2 bg-[#090c15] shrink-0">
+          <form
+            onSubmit={handleSend}
+            className="max-w-3xl mx-auto rounded-2xl bg-[#101626] border border-[#1e2742] focus-within:border-indigo-500/60 focus-within:ring-4 focus-within:ring-indigo-500/10 shadow-xl transition-all p-3 space-y-2.5"
           >
-            {isLoading ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Processing</span>
-              </>
-            ) : (
-              <>
-                <Send className="w-4 h-4" />
-                <span>Send</span>
-              </>
-            )}
-          </button>
-        </form>
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={
+                selectedDocObj
+                  ? `Ask a question about ${selectedDocObj.filename}...`
+                  : "Ask a question about your organization's documents..."
+              }
+              disabled={isLoading}
+              className="w-full bg-transparent px-2 py-1 text-sm text-white placeholder-slate-500 focus:outline-none disabled:opacity-60"
+            />
+
+            <div className="flex items-center justify-between pt-2 border-t border-[#1e2742]/80 gap-2">
+              {/* Compact "Searching: All Docs" Filter Pill */}
+              <div className="relative inline-flex items-center">
+                <div className="inline-flex items-center gap-1.5 pl-2.5 pr-6 py-1 rounded-lg bg-[#161e33] hover:bg-[#1c2640] border border-[#2e3b63]/60 text-xs text-slate-300 transition-colors relative">
+                  <FileText className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                  <span className="text-slate-400 font-normal">Searching:</span>
+                  <select
+                    aria-label="Filter documents to search"
+                    value={selectedDocId}
+                    onChange={(e) => setSelectedDocId(e.target.value)}
+                    disabled={isLoading}
+                    className="appearance-none bg-transparent text-slate-100 font-medium focus:outline-none cursor-pointer pr-1 max-w-[160px] sm:max-w-[220px] truncate"
+                  >
+                    <option value="all" className="bg-[#101626] text-slate-100">
+                      All Docs{availableDocs.length > 0 ? ` (${availableDocs.length})` : ""}
+                    </option>
+                    {availableDocs.map((doc) => (
+                      <option key={doc.id} value={doc.id} className="bg-[#101626] text-slate-100">
+                        {doc.filename}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="w-3 h-3 text-slate-400 absolute right-2 pointer-events-none" />
+                </div>
+              </div>
+
+              {/* Send Action */}
+              <button
+                type="submit"
+                disabled={isLoading || !query.trim()}
+                className="px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-indigo-600/20 transition-all cursor-pointer shrink-0"
+              >
+                {isLoading ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Searching...</span>
+                  </>
+                ) : (
+                  <>
+                    <span>Ask Chronos</span>
+                    <ArrowUp className="w-3.5 h-3.5" />
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
 
       {/* ======================================================== */}
-      {/* 4. DOCUMENT VIEWER POPUP MODAL                          */}
+      {/* 5. DOCUMENT VIEWER POPUP MODAL                          */}
       {/* ======================================================== */}
       <DocumentViewerModal
         isOpen={docModalState.isOpen}
@@ -916,54 +1069,54 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
       />
 
       {/* ======================================================== */}
-      {/* 5. DEVELOPER SETTINGS MODAL                             */}
+      {/* 6. SEARCH PREFERENCES MODAL                             */}
       {/* ======================================================== */}
       {isSettingsOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-150">
-          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden p-6 space-y-5 animate-fade-in-scale">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3.5">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-150">
+          <div className="w-full max-w-md bg-[#101626] border border-[#1e2742] rounded-2xl shadow-2xl overflow-hidden p-6 space-y-5 animate-fade-in-scale">
+            <div className="flex items-center justify-between border-b border-[#1e2742] pb-3.5">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center">
+                <div className="w-8 h-8 rounded-lg bg-indigo-500/15 text-indigo-400 flex items-center justify-center">
                   <Sliders className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-white">Pipeline Developer Settings</h3>
-                  <p className="text-[11px] text-slate-400">Configure multi-stage retrieval & reranking</p>
+                  <h3 className="text-sm font-bold text-white">Search Preferences</h3>
+                  <p className="text-[11px] text-slate-400">
+                    Customize how documents are searched and ranked
+                  </p>
                 </div>
               </div>
               <button
                 onClick={() => setIsSettingsOpen(false)}
-                className="p-1 text-slate-400 hover:text-slate-200 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                className="p-1 text-slate-400 hover:text-slate-200 hover:bg-[#161e33] rounded-lg transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Retrieval Strategy Section */}
             <div className="space-y-2">
               <label className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Retrieval Strategy
+                Search Mode
               </label>
               <div className="space-y-2">
                 {[
                   {
                     id: "hybrid",
-                    title: "Hybrid Search (Dense + BM25)",
-                    badge: "Default / Recommended",
-                    desc: "Reciprocal Rank Fusion (RRF) combining semantic vector similarity with exact keyword matching.",
+                    title: "Smart Hybrid Search",
+                    badge: "Recommended",
+                    desc: "Combines meaning-based understanding with exact keyword matching for best accuracy.",
                   },
                   {
                     id: "vector",
-                    title: "Dense Vector Search",
-                    badge: "Semantic Only",
-                    desc: "bge-small-en-v1.5 embeddings matched by cosine similarity in Qdrant.",
+                    title: "Conceptual Search",
+                    badge: "Semantic",
+                    desc: "Finds passages based on topic and meaning even if exact words differ.",
                   },
                   {
                     id: "bm25",
-                    title: "BM25 Sparse Keyword Search",
+                    title: "Exact Keyword Search",
                     badge: "Exact Match",
-                    desc: "In-memory inverted index scoring exact token and term frequencies.",
+                    desc: "Prioritizes exact terms, codes, and policy identifiers.",
                   },
                 ].map((item) => (
                   <div
@@ -971,8 +1124,8 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
                     onClick={() => setStrategy(item.id)}
                     className={`p-3 rounded-xl border cursor-pointer transition-all ${
                       strategy === item.id
-                        ? "bg-indigo-600/15 border-indigo-500/40 text-slate-100"
-                        : "bg-slate-950/50 border-slate-800 hover:border-slate-700 text-slate-300"
+                        ? "bg-indigo-600/15 border-indigo-500/45 text-slate-100"
+                        : "bg-[#090c15]/50 border-[#1e2742] hover:border-[#2e3b63] text-slate-300"
                     }`}
                   >
                     <div className="flex items-center justify-between text-xs font-medium">
@@ -981,7 +1134,7 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
                         className={`text-[10px] px-1.5 py-0.5 rounded ${
                           strategy === item.id
                             ? "bg-indigo-500/20 text-indigo-300 font-semibold"
-                            : "bg-slate-800 text-slate-400"
+                            : "bg-[#161e33] text-slate-400"
                         }`}
                       >
                         {item.badge}
@@ -993,12 +1146,13 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
               </div>
             </div>
 
-            {/* Reranker Section */}
-            <div className="pt-2 border-t border-slate-800 space-y-3">
+            <div className="pt-2 border-t border-[#1e2742] space-y-3">
               <div className="flex items-center justify-between">
                 <div>
-                  <div className="text-xs font-semibold text-slate-200">FlashRank Cross-Encoder</div>
-                  <div className="text-[11px] text-slate-400">ms-marco-TinyBERT-L-2-v2 reranking (+~30ms)</div>
+                  <div className="text-xs font-semibold text-slate-200">Precision Relevance Reranking</div>
+                  <div className="text-[11px] text-slate-400">
+                    Double-checks top document matches before answering
+                  </div>
                 </div>
                 <label className="relative inline-flex items-center cursor-pointer">
                   <input
@@ -1007,13 +1161,12 @@ export default function ChatInterface({ onNavigateToDocs }: ChatInterfaceProps) 
                     onChange={(e) => setUseReranker(e.target.checked)}
                     className="sr-only peer"
                   />
-                  <div className="w-9 h-5 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+                  <div className="w-9 h-5 bg-[#161e33] peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
                 </label>
               </div>
             </div>
 
-            {/* Modal Footer */}
-            <div className="pt-3 border-t border-slate-800 flex items-center justify-between">
+            <div className="pt-3 border-t border-[#1e2742] flex items-center justify-between">
               <button
                 onClick={() => {
                   setStrategy("hybrid");

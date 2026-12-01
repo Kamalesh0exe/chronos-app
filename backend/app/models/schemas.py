@@ -102,6 +102,7 @@ class DocumentUploadResponse(BaseModel):
 class ChatRequest(BaseModel):
     query: str
     conversation_id: Optional[str] = None
+    document_id: Optional[str] = None
     retrieval_strategy: str = "hybrid"  # "vector", "bm25", "hybrid"
     use_reranker: bool = True
     use_query_expansion: str = "none"  # "none", "multi_query", "hyde"

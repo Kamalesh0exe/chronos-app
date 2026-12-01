@@ -32,6 +32,7 @@ def retrieve_relevant_chunks(
     top_k_initial: int = 20,
     organization_id: Optional[str] = None,
     allowed_access_levels: Optional[List[str]] = None,
+    document_id: Optional[str] = None,
 ) -> Tuple[List[Tuple[str, float, Dict[str, Any]]], Dict[str, float]]:
     """Execute multi-stage retrieval with tenant isolation and role-based filtering."""
     metrics: Dict[str, float] = {}
@@ -47,6 +48,7 @@ def retrieve_relevant_chunks(
             top_k=top_k_initial,
             organization_id=organization_id,
             allowed_access_levels=allowed_access_levels,
+            document_id=document_id,
         )
 
     if strategy in ["bm25", "hybrid"]:
@@ -55,6 +57,7 @@ def retrieve_relevant_chunks(
             top_k=top_k_initial,
             organization_id=organization_id,
             allowed_access_levels=allowed_access_levels,
+            document_id=document_id,
         )
 
     # Combine or select results
